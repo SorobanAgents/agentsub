@@ -1,0 +1,34 @@
+{
+  "name": "@sparkysolutions/agentsub",
+  "version": "0.1.0",
+  "type": "module",
+  "description": "Autonomous Web3 Recurring Subscription & Auto-Debit Protocol on Stellar Soroban Protocol 30.",
+  "main": "dist/index.js",
+  "types": "dist/index.d.ts",
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "test": "node test/test-agentsub.js",
+    "verify:mainnet": "npx tsx scripts/verify-mainnet-agentsub.ts"
+  },
+  "keywords": [
+    "stellar",
+    "soroban",
+    "protocol-30",
+    "ai-agents",
+    "subscription-protocol",
+    "auto-debit",
+    "web3-saas-billing",
+    "eip-1337",
+    "scoped-allowance"
+  ],
+  "author": "Mukesh Biswas (sparkysolutions10-pixel)",
+  "license": "MIT",
+  "dependencies": {
+    "@stellar/stellar-sdk": "^13.1.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.5.0",
+    "tsx": "^4.19.0",
+    "typescript": "^5.5.4"
+  }
+}
