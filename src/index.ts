@@ -8,3 +8,4 @@
 export * from "./types/index.js";
 export * from "./engine/subscription-manager.js";
 export * from "./engine/auto-debit-keeper.js";
+export * from "./soroban-adapter.js";

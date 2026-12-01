@@ -1,7 +1,19 @@
 #![no_std]
 use soroban_sdk::{
-    contract, contractimpl, contracttype, symbol_short, Address, Env, Symbol,
+    contract, contracterror, contractevent, contractimpl, contracttype, token, Address, Env,
 };
+
+#[contracterror]
+#[derive(Copy, Clone, Debug, Eq, PartialEq, PartialOrd, Ord)]
+#[repr(u32)]
+pub enum SubError {
+    InvalidTerms = 1,
+    AgreementNotFound = 2,
+    SubscriptionInactive = 3,
+    IntervalNotReached = 4,
+    Unauthorized = 5,
+    InsufficientPrepaidEscrow = 6,
+}
 
 #[contracttype]
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -9,9 +21,12 @@ pub struct SubscriptionAgreement {
     pub id: u64,
     pub subscriber: Address,
     pub merchant: Address,
+    pub token: Address,
     pub rate_stroops: i128,
+    pub keeper_tip_stroops: i128,
     pub interval_ledgers: u32,
     pub next_charge_ledger: u32,
+    pub escrow_balance_stroops: i128,
     pub spend_cap_stroops: i128,
     pub total_spent_stroops: i128,
     pub is_active: bool,
@@ -24,25 +39,47 @@ pub enum DataKey {
     AgreementCount,
 }
 
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SubscriptionChargedEvent {
+    pub agreement_id: u64,
+    pub merchant_payout: i128,
+    pub keeper_tip: i128,
+}
+
 #[contract]
 pub struct AgentSubRegistry;
 
 #[contractimpl]
 impl AgentSubRegistry {
-    /// Creates and authorizes a recurring subscription agreement on Soroban Protocol 30.
+    /// Creates a prefunded SAC recurring subscription with spend cap & permissionless keeper incentives.
     pub fn create_subscription(
         env: Env,
         subscriber: Address,
         merchant: Address,
+        token: Address,
         rate_stroops: i128,
+        keeper_tip_stroops: i128,
         interval_ledgers: u32,
         spend_cap_stroops: i128,
-    ) -> u64 {
+        initial_escrow_stroops: i128,
+    ) -> Result<u64, SubError> {
         subscriber.require_auth();
 
-        if rate_stroops <= 0 || interval_ledgers == 0 || spend_cap_stroops < rate_stroops {
-            panic!("Invalid subscription terms");
+        if rate_stroops <= 0
+            || keeper_tip_stroops < 0
+            || interval_ledgers == 0
+            || spend_cap_stroops < rate_stroops + keeper_tip_stroops
+            || initial_escrow_stroops <= 0
+        {
+            return Err(SubError::InvalidTerms);
         }
+
+        token::Client::new(&env, &token).transfer(
+            &subscriber,
+            &env.current_contract_address(),
+            &initial_escrow_stroops,
+        );
 
         let current_ledger = env.ledger().sequence();
         let agreement_id: u64 = env
@@ -54,11 +91,14 @@ impl AgentSubRegistry {
 
         let agreement = SubscriptionAgreement {
             id: agreement_id,
-            subscriber: subscriber.clone(),
+            subscriber,
             merchant,
+            token,
             rate_stroops,
+            keeper_tip_stroops,
             interval_ledgers,
             next_charge_ledger: current_ledger + interval_ledgers,
+            escrow_balance_stroops: initial_escrow_stroops,
             spend_cap_stroops,
             total_spent_stroops: 0,
             is_active: true,
@@ -71,139 +111,166 @@ impl AgentSubRegistry {
         env.storage()
             .persistent()
             .set(&DataKey::AgreementCount, &agreement_id);
+        env.storage()
+            .persistent()
+            .extend_ttl(&DataKey::Agreement(agreement_id), 100_000, 200_000);
 
-        // Bump storage rent for 100,000 ledgers (~7 days on Stellar)
-        env.storage().persistent().extend_ttl(
-            &DataKey::Agreement(agreement_id),
-            100_000,
-            200_000,
-        );
-
-        agreement_id
+        Ok(agreement_id)
     }
 
-    /// Triggers an autonomous recurring auto-debit charge when the interval has elapsed.
-    pub fn charge_subscription(env: Env, agreement_id: u64, _keeper: Address) -> bool {
+    /// Permissionless keeper trigger: settles SAC merchant fee + keeper tip when interval elapses.
+    pub fn charge_subscription(
+        env: Env,
+        agreement_id: u64,
+        keeper: Address,
+    ) -> Result<bool, SubError> {
+        keeper.require_auth();
         let mut agreement: SubscriptionAgreement = env
             .storage()
             .persistent()
             .get(&DataKey::Agreement(agreement_id))
-            .expect("Agreement not found");
+            .ok_or(SubError::AgreementNotFound)?;
 
         if !agreement.is_active {
-            panic!("Subscription is inactive");
+            return Err(SubError::SubscriptionInactive);
         }
 
         let current_ledger = env.ledger().sequence();
         if current_ledger < agreement.next_charge_ledger {
-            panic!("Charge interval not reached");
+            return Err(SubError::IntervalNotReached);
         }
 
-        if agreement.total_spent_stroops + agreement.rate_stroops > agreement.spend_cap_stroops {
+        let total_charge = agreement.rate_stroops + agreement.keeper_tip_stroops;
+        if agreement.total_spent_stroops + total_charge > agreement.spend_cap_stroops {
             agreement.is_active = false;
             env.storage()
                 .persistent()
                 .set(&DataKey::Agreement(agreement_id), &agreement);
-            return false;
+            return Ok(false);
+        }
+        if agreement.escrow_balance_stroops < total_charge {
+            return Err(SubError::InsufficientPrepaidEscrow);
         }
 
-        agreement.total_spent_stroops += agreement.rate_stroops;
+        agreement.escrow_balance_stroops -= total_charge;
+        agreement.total_spent_stroops += total_charge;
         agreement.next_charge_ledger = current_ledger + agreement.interval_ledgers;
-
         env.storage()
             .persistent()
             .set(&DataKey::Agreement(agreement_id), &agreement);
 
-        env.events().publish(
-            (symbol_short!("charged"), agreement.subscriber.clone()),
-            (agreement_id, agreement.rate_stroops),
+        let token_client = token::Client::new(&env, &agreement.token);
+        token_client.transfer(
+            &env.current_contract_address(),
+            &agreement.merchant,
+            &agreement.rate_stroops,
         );
+        if agreement.keeper_tip_stroops > 0 {
+            token_client.transfer(
+                &env.current_contract_address(),
+                &keeper,
+                &agreement.keeper_tip_stroops,
+            );
+        }
 
-        true
+        SubscriptionChargedEvent {
+            agreement_id,
+            merchant_payout: agreement.rate_stroops,
+            keeper_tip: agreement.keeper_tip_stroops,
+        }
+        .publish(&env);
+
+        Ok(true)
     }
 
-    /// Allows the subscriber to cancel the recurring auto-debit subscription at any time.
-    pub fn cancel_subscription(env: Env, agreement_id: u64, caller: Address) -> bool {
+    /// Cancels subscription and refunds any unspent prepaid SAC escrow to subscriber.
+    pub fn cancel_subscription(
+        env: Env,
+        agreement_id: u64,
+        caller: Address,
+    ) -> Result<i128, SubError> {
         caller.require_auth();
-
         let mut agreement: SubscriptionAgreement = env
             .storage()
             .persistent()
             .get(&DataKey::Agreement(agreement_id))
-            .expect("Agreement not found");
+            .ok_or(SubError::AgreementNotFound)?;
 
         if agreement.subscriber != caller && agreement.merchant != caller {
-            panic!("Unauthorized cancellation");
+            return Err(SubError::Unauthorized);
         }
 
+        let refund = agreement.escrow_balance_stroops;
         agreement.is_active = false;
+        agreement.escrow_balance_stroops = 0;
         env.storage()
             .persistent()
             .set(&DataKey::Agreement(agreement_id), &agreement);
 
-        env.events().publish(
-            (symbol_short!("canceled"), caller),
-            agreement_id,
-        );
+        if refund > 0 {
+            token::Client::new(&env, &agreement.token).transfer(
+                &env.current_contract_address(),
+                &agreement.subscriber,
+                &refund,
+            );
+        }
 
-        true
+        Ok(refund)
     }
 
-    /// Queries the live state of a subscription agreement.
     pub fn get_subscription(env: Env, agreement_id: u64) -> Option<SubscriptionAgreement> {
-        env.storage().persistent().get(&DataKey::Agreement(agreement_id))
+        env.storage()
+            .persistent()
+            .get(&DataKey::Agreement(agreement_id))
     }
 }
 
 #[cfg(test)]
 mod test {
     use super::*;
-    use soroban_sdk::{testutils::Address as _, testutils::Ledger as _, Env};
+    use soroban_sdk::{
+        testutils::{Address as _, Ledger as _},
+        token::StellarAssetClient,
+        Env,
+    };
 
     #[test]
-    fn test_subscription_lifecycle() {
+    fn test_sac_subscription_keeper_payout_and_cancel_refund() {
         let env = Env::default();
         env.mock_all_auths();
-
-        let contract_id = env.register(AgentSubRegistry, ());
-        let client = AgentSubRegistryClient::new(&env, &contract_id);
 
         let subscriber = Address::generate(&env);
         let merchant = Address::generate(&env);
         let keeper = Address::generate(&env);
 
-        let rate_stroops = 1_000_000i128; // 0.10 XLM
-        let interval_ledgers = 100u32;
-        let spend_cap_stroops = 5_000_000i128; // 0.50 XLM max
+        let sac = env.register_stellar_asset_contract_v2(subscriber.clone());
+        let sac_admin = StellarAssetClient::new(&env, &sac.address());
+        let token_client = token::Client::new(&env, &sac.address());
+        sac_admin.mint(&subscriber, &10_000_000);
 
-        // 1. Create subscription
+        let contract_id = env.register(AgentSubRegistry, ());
+        let client = AgentSubRegistryClient::new(&env, &contract_id);
+
         let agreement_id = client.create_subscription(
             &subscriber,
             &merchant,
-            &rate_stroops,
-            &interval_ledgers,
-            &spend_cap_stroops,
+            &sac.address(),
+            &1_000_000,
+            &50_000,
+            &100u32,
+            &5_000_000,
+            &3_000_000,
         );
-        assert_eq!(agreement_id, 1);
+        assert_eq!(token_client.balance(&contract_id), 3_000_000);
 
-        let sub = client.get_subscription(&agreement_id).unwrap();
-        assert_eq!(sub.is_active, true);
-        assert_eq!(sub.rate_stroops, rate_stroops);
-
-        // 2. Advance ledger past interval and execute auto-debit charge
         env.ledger().set_sequence_number(150);
-        let charged = client.charge_subscription(&agreement_id, &keeper);
-        assert_eq!(charged, true);
+        assert!(client.charge_subscription(&agreement_id, &keeper));
+        assert_eq!(token_client.balance(&merchant), 1_000_000);
+        assert_eq!(token_client.balance(&keeper), 50_000);
 
-        let updated_sub = client.get_subscription(&agreement_id).unwrap();
-        assert_eq!(updated_sub.total_spent_stroops, rate_stroops);
-        assert_eq!(updated_sub.next_charge_ledger, 250);
-
-        // 3. Cancel subscription
-        let canceled = client.cancel_subscription(&agreement_id, &subscriber);
-        assert_eq!(canceled, true);
-
-        let canceled_sub = client.get_subscription(&agreement_id).unwrap();
-        assert_eq!(canceled_sub.is_active, false);
+        let refund = client.cancel_subscription(&agreement_id, &subscriber);
+        assert_eq!(refund, 1_950_000);
+        assert_eq!(token_client.balance(&subscriber), 8_950_000);
+        assert!(!client.get_subscription(&agreement_id).unwrap().is_active);
     }
 }

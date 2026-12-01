@@ -78,3 +78,14 @@ cargo test --manifest-path contracts/agentsub_registry/Cargo.toml
 
 ## 🛡️ License
 MIT License. Authored by SparkyPunk for SorobanAgents ecosystem.
+
+## Live Soroban Protocol 30 Deployment (Testnet)
+
+- **Contract ID:** `CCAOY7RJFVCWZQPV6H7WGG5EGEIBAXIJYSMT42ZFRNF3J5AS5H3EGJ5L`
+- **Explorer:** https://stellar.expert/explorer/testnet/contract/CCAOY7RJFVCWZQPV6H7WGG5EGEIBAXIJYSMT42ZFRNF3J5AS5H3EGJ5L
+- **SAC Token (Testnet XLM):** `CDLZFC3SYJYDZT7K67VZ75HPJVIEUVNIXF47ZG2FB2RMQQVU2HHGCYSC`
+- **WASM SHA-256:** `00590e4b755c2d9ba345c2fd3ebe102b2c561d83019ded98660c03f7dc2edfc2` (15.37 KB)
+
+### Verified Live Transactions
+- `createSubTx`: `e5fff89e407fd2727ade0bf03cf897c8ca2930f924838a1b0d1311418a348c66`
+- `chargeSubTx`: `f728fc8241050ebaf3d221245f1160008889c7f9208e653209f17ebed5795f94`
