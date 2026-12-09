@@ -273,4 +273,177 @@ mod test {
         assert_eq!(token_client.balance(&subscriber), 8_950_000);
         assert!(!client.get_subscription(&agreement_id).unwrap().is_active);
     }
+
+    #[test]
+    fn test_unauthorized_third_party_cancel_rejected() {
+        let env = Env::default();
+        env.mock_all_auths();
+
+        let subscriber = Address::generate(&env);
+        let merchant = Address::generate(&env);
+        let intruder = Address::generate(&env);
+
+        let sac = env.register_stellar_asset_contract_v2(subscriber.clone());
+        StellarAssetClient::new(&env, &sac.address()).mint(&subscriber, &5_000_000);
+
+        let contract_id = env.register(AgentSubRegistry, ());
+        let client = AgentSubRegistryClient::new(&env, &contract_id);
+
+        let id = client.create_subscription(
+            &subscriber,
+            &merchant,
+            &sac.address(),
+            &1_000_000,
+            &50_000,
+            &100u32,
+            &5_000_000,
+            &3_000_000,
+        );
+
+        assert_eq!(
+            client.try_cancel_subscription(&id, &intruder),
+            Err(Ok(SubError::Unauthorized))
+        );
+        let sub = client.get_subscription(&id).unwrap();
+        assert!(sub.is_active);
+        assert_eq!(sub.escrow_balance_stroops, 3_000_000);
+    }
+
+    #[test]
+    fn test_premature_charge_before_next_charge_ledger_rejected() {
+        let env = Env::default();
+        env.mock_all_auths();
+
+        let subscriber = Address::generate(&env);
+        let merchant = Address::generate(&env);
+        let keeper = Address::generate(&env);
+
+        let sac = env.register_stellar_asset_contract_v2(subscriber.clone());
+        StellarAssetClient::new(&env, &sac.address()).mint(&subscriber, &5_000_000);
+
+        let contract_id = env.register(AgentSubRegistry, ());
+        let client = AgentSubRegistryClient::new(&env, &contract_id);
+
+        env.ledger().set_sequence_number(10);
+        let id = client.create_subscription(
+            &subscriber,
+            &merchant,
+            &sac.address(),
+            &1_000_000,
+            &50_000,
+            &100u32,
+            &5_000_000,
+            &3_000_000,
+        );
+
+        // Ledger 109 < next_charge_ledger (110) must fail with IntervalNotReached (#4)
+        env.ledger().set_sequence_number(109);
+        assert_eq!(
+            client.try_charge_subscription(&id, &keeper),
+            Err(Ok(SubError::IntervalNotReached))
+        );
+    }
+
+    #[test]
+    fn test_over_cap_boundary_deactivates_subscription() {
+        let env = Env::default();
+        env.mock_all_auths();
+
+        let subscriber = Address::generate(&env);
+        let merchant = Address::generate(&env);
+        let keeper = Address::generate(&env);
+
+        let sac = env.register_stellar_asset_contract_v2(subscriber.clone());
+        StellarAssetClient::new(&env, &sac.address()).mint(&subscriber, &10_000_000);
+
+        let contract_id = env.register(AgentSubRegistry, ());
+        let client = AgentSubRegistryClient::new(&env, &contract_id);
+
+        // Each charge is 1_050_000; spend_cap = 1_500_000 allows 1 charge, 2nd exceeds cap
+        let id = client.create_subscription(
+            &subscriber,
+            &merchant,
+            &sac.address(),
+            &1_000_000,
+            &50_000,
+            &50u32,
+            &1_500_000,
+            &5_000_000,
+        );
+
+        env.ledger().set_sequence_number(60);
+        assert!(client.charge_subscription(&id, &keeper));
+
+        // Second charge exceeds spend_cap -> returns Ok(false) and deactivates subscription
+        env.ledger().set_sequence_number(120);
+        assert!(!client.charge_subscription(&id, &keeper));
+        assert!(!client.get_subscription(&id).unwrap().is_active);
+
+        // Subsequent charge fails with SubscriptionInactive (#3)
+        env.ledger().set_sequence_number(200);
+        assert_eq!(
+            client.try_charge_subscription(&id, &keeper),
+            Err(Ok(SubError::SubscriptionInactive))
+        );
+    }
+
+    #[test]
+    fn test_insufficient_escrow_and_invalid_terms_rejected() {
+        let env = Env::default();
+        env.mock_all_auths();
+
+        let subscriber = Address::generate(&env);
+        let merchant = Address::generate(&env);
+        let keeper = Address::generate(&env);
+
+        let sac = env.register_stellar_asset_contract_v2(subscriber.clone());
+        StellarAssetClient::new(&env, &sac.address()).mint(&subscriber, &5_000_000);
+
+        let contract_id = env.register(AgentSubRegistry, ());
+        let client = AgentSubRegistryClient::new(&env, &contract_id);
+
+        // Invalid terms: zero rate, zero escrow, spend_cap < rate + tip
+        assert_eq!(
+            client.try_create_subscription(&subscriber, &merchant, &sac.address(), &0, &0, &10, &100, &100),
+            Err(Ok(SubError::InvalidTerms))
+        );
+        assert_eq!(
+            client.try_create_subscription(&subscriber, &merchant, &sac.address(), &100, &0, &10, &100, &0),
+            Err(Ok(SubError::InvalidTerms))
+        );
+        assert_eq!(
+            client.try_create_subscription(&subscriber, &merchant, &sac.address(), &100, &50, &10, &120, &500),
+            Err(Ok(SubError::InvalidTerms))
+        );
+
+        // Valid subscription with escrow smaller than one charge -> InsufficientPrepaidEscrow (#6)
+        let id = client.create_subscription(
+            &subscriber,
+            &merchant,
+            &sac.address(),
+            &1_000_000,
+            &50_000,
+            &10u32,
+            &5_000_000,
+            &500_000,
+        );
+        env.ledger().set_sequence_number(20);
+        assert_eq!(
+            client.try_charge_subscription(&id, &keeper),
+            Err(Ok(SubError::InsufficientPrepaidEscrow))
+        );
+    }
+
+    #[test]
+    #[should_panic]
+    fn test_create_subscription_panics_without_subscriber_auth() {
+        let env = Env::default();
+        let subscriber = Address::generate(&env);
+        let merchant = Address::generate(&env);
+        let token_addr = Address::generate(&env);
+
+        let contract_id = env.register(AgentSubRegistry, ());
+        let client = AgentSubRegistryClient::new(&env, &contract_id);
+        client.create_subscription(&subscriber, &merchant, &token_addr, &100, &0, &10, &500, &200);
+    }
 }
