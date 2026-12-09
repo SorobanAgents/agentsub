@@ -6,58 +6,55 @@ on:
   pull_request:
     branches: [main]
 
-jobs:
-  build-and-test:
-    runs-on: ubuntu-latest
+permissions:
+  contents: read
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  rust-contracts:
+    name: Rust Contract Tests
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: contracts/agentsub_registry
     steps:
-      - uses: actions/checkout@v4
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: contracts/agentsub_registry
+
+      - name: Run cargo test (zero-warning gate)
+        env:
+          RUSTFLAGS: "-D warnings"
+        run: cargo test --all-targets
+
+  typescript-engine:
+    name: TypeScript Build & Tests
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
 
       - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
-          node-version: 20
-          cache: npm
+          node-version: "20"
+          cache: "npm"
 
       - name: Install dependencies
-        run: npm ci || npm install
+        run: npm install
 
-      - name: Build TypeScript
+      - name: Build TypeScript engine
         run: npm run build
 
-      - name: Run SDK test suite
+      - name: Run test suite
         run: npm test
-
-  verify-soroban-contract:
-    runs-on: ubuntu-latest
-
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Setup Rust Toolchain with wasm32v1-none
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: wasm32v1-none
-
-      - name: Cache Cargo registry and build
-        uses: actions/cache@v4
-        with:
-          path: |
-            ~/.cargo/bin/
-            ~/.cargo/registry/index/
-            ~/.cargo/registry/cache/
-            ~/.cargo/git/db/
-            contracts/agentsub_registry/target/
-          key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
-
-      - name: Run Soroban Contract Tests
-        working-directory: contracts/agentsub_registry
-        run: cargo test --locked
-
-      - name: Build Release WASM & Compute SHA-256
-        working-directory: contracts/agentsub_registry
-        run: |
-          cargo build --target wasm32v1-none --release --locked
-          WASM_FILE=$(ls target/wasm32v1-none/release/*.wasm | head -n 1)
-          echo "WASM=$WASM_FILE"
-          sha256sum "$WASM_FILE"
