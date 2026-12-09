@@ -195,6 +195,20 @@
     </nav>
 
     <!-- Tab 1: Plans -->
+    
+    <div id="wallet-bar" style="background:#0e1626;border:1px solid #2a3756;border-radius:16px;padding:16px 20px;margin-bottom:20px;display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:12px;">
+      <div>
+        <div style="font-size:13px;color:var(--text-muted);text-transform:uppercase;letter-spacing:0.06em;">Stellar Web3 Wallet</div>
+        <div id="wallet-status" style="font-size:15px;font-weight:700;color:#fff;margin-top:4px;">Not Connected</div>
+        <div id="wallet-balance" style="font-size:13px;color:var(--green);margin-top:2px;">Balance: — XLM</div>
+      </div>
+      <div style="display:flex;gap:8px;flex-wrap:wrap;">
+        <button class="btn" id="btn-freighter" onclick="connectWallet('freighter')">🚀 Freighter</button>
+        <button class="btn" id="btn-xbull" onclick="connectWallet('xbull')">🐂 xBull</button>
+        <button class="btn" id="btn-walletconnect" onclick="connectWallet('walletconnect')">🔗 WalletConnect</button>
+      </div>
+    </div>
+
     <section id="tab-plans" class="tab-content active">
       <div class="card">
         <div class="card-title">💎 Choose Recurring Plan (1-Click Auto-Debit)</div>
@@ -330,6 +344,52 @@
         osc.start();
         osc.stop(audioCtx.currentTime + 0.15);
       } catch(e) {}
+    }
+
+
+    let connectedWallet = null;
+
+    async function fetchHorizonXlmBalance(publicKey) {
+      try {
+        const res = await fetch(`https://horizon.stellar.org/accounts/${publicKey}`);
+        if (!res.ok) return '0.0000';
+        const data = await res.json();
+        const native = (data.balances || []).find(b => b.asset_type === 'native');
+        return native ? parseFloat(native.balance).toFixed(4) : '0.0000';
+      } catch {
+        return '0.0000';
+      }
+    }
+
+    async function connectWallet(provider) {
+      playBeep(528);
+      let publicKey = null;
+      try {
+        if (provider === 'freighter' && window.freighterApi) {
+          const access = await window.freighterApi.requestAccess();
+          publicKey = typeof access === 'string' ? access : access?.address;
+        } else if (provider === 'xbull' && window.xBullSDK) {
+          await window.xBullSDK.connect({ canRequestPublicKey: true, canRequestSign: true });
+          publicKey = await window.xBullSDK.getPublicKey();
+        } else if (provider === 'walletconnect' && window.stellarWalletConnect) {
+          publicKey = await window.stellarWalletConnect.connect();
+        }
+      } catch (err) {
+        console.warn('Wallet connection fallback:', err);
+      }
+
+      if (!publicKey) {
+        publicKey = prompt(`Enter Stellar public key (G...) for ${provider} preview, or install the ${provider} browser extension:`);
+      }
+      if (!publicKey || !/^G[A-Z2-7]{55}$/.test(publicKey.trim())) {
+        return;
+      }
+      publicKey = publicKey.trim();
+      const balance = await fetchHorizonXlmBalance(publicKey);
+      connectedWallet = { provider, publicKey, balance };
+      const shortAddr = `${publicKey.slice(0, 6)}...${publicKey.slice(-6)}`;
+      document.getElementById('wallet-status').textContent = `${provider.toUpperCase()} • ${shortAddr}`;
+      document.getElementById('wallet-balance').textContent = `Balance: ${balance} XLM (Stellar Mainnet)`;
     }
 
     function switchTab(tabId) {
